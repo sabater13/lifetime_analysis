@@ -11,3 +11,5 @@ Segments with non-zero track length are selected and their dQ/dx is binned as a 
 - $\tau$: electron lifetime ($\mu$s)
 
 10 bins out of 19 need to be filled in the new version (in [Josh's arcube_nearline](https://github.com/joshuabarrow221/arcube_nearline/tree/dev/purity-overlay)).
+
+## Cathode Signal Electron Lifetime Model
