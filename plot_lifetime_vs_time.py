@@ -76,9 +76,22 @@ def main():
               f"{r['lifetime_us']:.1f} ± {r['error_us']:.1f} µs  "
               f"({r['n_segments']} segs, {r['n_files']} files)")
 
-    times    = [r['timestamp'] for r in records]
-    lifetimes = np.array([r['lifetime_us'] for r in records])
-    errors    = np.array([r['error_us']    for r in records])
+    # Maximum allowed relative uncertainty
+    max_relative_error = 0.20  # 20 %
+    
+    # Filter points
+    filtered_records = [
+        r for r in records
+        if r['lifetime_us'] > 0
+        and r['error_us'] / r['lifetime_us'] <= max_relative_error
+    ]
+    
+    print(f"\nFiltered out {len(records) - len(filtered_records)} "
+          f"points with relative error > {max_relative_error*100:.0f}%")
+    
+    times = [r['timestamp'] for r in filtered_records]
+    lifetimes = np.array([r['lifetime_us'] for r in filtered_records])
+    errors = np.array([r['error_us'] for r in filtered_records])
 
     fig, ax = plt.subplots(figsize=(12, 5))
 
@@ -111,7 +124,7 @@ def main():
     # else:
     #     major_locator = mdates.HourLocator(interval=4, tz=timezone.utc)
     
-    major_locator = mdates.HourLocator(interval=10, tz=timezone.utc)
+    major_locator = mdates.HourLocator(interval=20, tz=timezone.utc)
     
     ax.xaxis.set_major_locator(major_locator)
     ax.xaxis.set_major_formatter(mdates.DateFormatter('%d/%m\n%H:%M', tz=timezone.utc))
@@ -124,6 +137,7 @@ def main():
 
     ax.set_xlabel('Time (UTC)')
     ax.set_ylabel('Electron lifetime [µs]')
+    ax.set_ylim(0, 3500)
     ax.set_title(args.title)
     ax.legend(fontsize=9)
     ax.grid(axis='both', linestyle='--', alpha=0.4)
