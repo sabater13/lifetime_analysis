@@ -1,113 +1,221 @@
-# #!/bin/bash
-# Run a pooled electron lifetime fit for each 1-hour window from a start time
-# to the latest available files, writing one JSON and one plot per window.
-#
-# Usage:
-#   bash run_hourly_lifetime.sh
-#
-# Time range: 2026-11-03 21:00 UTC  →  now (script end time)
-# Input directory scanned for packet-*.FLOW.hdf5 files.
-INPUT_DIR_03="/global/cfs/cdirs/dune/www/data/2x2/nearline_run3/flowed_charge/Operations/20261122-phase2-beam"
-INPUT_DIR_04="/global/cfs/cdirs/dune/www/data/2x2/nearline_run3/flowed_charge/Operations/20261122-phase2-beam_v2"
-INPUT_DIR_05="/global/cfs/cdirs/dune/www/data/2x2/nearline_run3/flowed_charge/Operations/20261122-phase2-beam_v2"
-INPUT_DIR_06="/global/cfs/cdirs/dune/www/data/2x2/nearline_run3/flowed_charge/Operations/20261123-phase2-beam"
+#!/bin/bash
+
+BASE_DIR="/global/cfs/cdirs/dune/www/data/2x2/nearline_run3/flowed_charge"
 
 OUTPUT_DIR="/pscratch/sd/e/esabater/2x2_lifetime/lifetime_analysis/lifetime_hourly"
 
-SCRIPT="$(dirname "$0")/lifetime_quick_fit.py"
+SCRIPT="/pscratch/sd/e/esabater/2x2_lifetime/lifetime_analysis/lifetime_quick_fit.py"
 
-mkdir -p "$OUTPUT_DIR/plots"
-mkdir -p "$OUTPUT_DIR/jsons"
+WINDOW_START_EPOCH=$(date -u -d "2026-11-17 02:00:00" +%s)
+WINDOW_END_EPOCH=$(date -u -d "2026-12-04 14:00:00" +%s)
 
-# time window configuration
-# Start: 2026-11-03 21:00:00 UTC  (yesterday 9 pm)
-WINDOW_START_EPOCH=$(date -u -d "2026-11-03 21:00:00" +%s)
-# End: now
-WINDOW_END_EPOCH=$(date -u -d "2026-11-04 21:00:00" +%s) #$(date -u +%s)
-WINDOW_SIZE=3600 # in seconds
+WINDOW_SIZE=7200
+MAX_JOBS=2
 
-# collect and sort ALL available files
-echo "Scanning input directories for FLOW files..."
-mapfile -d '' ALL_FILES < <(
-    find "$INPUT_DIR_03" "$INPUT_DIR_04" -maxdepth 1 -type f \
-        -name "packet-*.FLOW.hdf5" -print0 2>/dev/null | sort -z
-)
-echo "Found ${#ALL_FILES[@]} total FLOW files (both directories combined)"
-echo "  03 dir: $INPUT_DIR_03"
-echo "  04 dir: $INPUT_DIR_04"
+mkdir -p "$OUTPUT_DIR/plots" "$OUTPUT_DIR/jsons"
+
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+
+# ============================================================
+# Discover files
+# ============================================================
+
+echo "========================================================"
+echo "Hourly lifetime analysis"
+echo "========================================================"
+
+echo "Window size: $WINDOW_SIZE seconds"
+echo "Parallel jobs: $MAX_JOBS"
 echo ""
 
-# convert a filename timestamp (YYYY_MM_DD_HH_MM_SS) to epoch seconds
-ts_to_epoch() {
-    local ts="$1"
-    # ts format: YYYY_MM_DD_HH_MM_SS
-    local formatted
-    formatted=$(echo "$ts" | sed 's/_\([0-9]\{2\}\)_\([0-9]\{2\}\)_\([0-9]\{2\}\)$/ \1:\2:\3/' \
-                           | sed 's/_/-/g; s/ /_/')
-    # formatted is now YYYY-MM-DD_HH:MM:SS  → pass to date
-    date -u -d "${formatted/_/ }" +%s 2>/dev/null || echo 0
-}
+mapfile -d '' ALL_FILES < <(
+    find "$BASE_DIR" \
+        -type f \
+        -name "packet-*.FLOW.hdf5" \
+        -print0 2>/dev/null
+)
 
-# loop over 1-hour windows
-win_start=$WINDOW_START_EPOCH
-n_windows=0
+echo "Found ${#ALL_FILES[@]} files."
 
-while (( win_start < WINDOW_END_EPOCH )); do
-    win_end=$(( win_start + WINDOW_SIZE ))
-    # Clamp to now so the label is accurate even for a partial last window
+# ============================================================
+# Assign files to windows
+# ============================================================
+
+declare -A WINDOW_FILES
+declare -A WINDOW_COUNTS
+
+n_valid=0
+n_outside=0
+n_invalid=0
+
+echo "Assigning files to windows..."
+
+for file in "${ALL_FILES[@]}"; do
+
+    filename=${file##*/}
+
+    if [[ "$filename" =~ ([0-9]{4})_([0-9]{2})_([0-9]{2})_([0-9]{2})_([0-9]{2})_([0-9]{2}) ]]; then
+
+        ts="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+
+        epoch=$(date -u -d "$ts" +%s 2>/dev/null) || {
+            n_invalid=$((n_invalid + 1))
+            continue
+        }
+
+        if (( epoch < WINDOW_START_EPOCH || epoch >= WINDOW_END_EPOCH )); then
+            n_outside=$((n_outside + 1))
+            continue
+        fi
+
+        win_start=$((WINDOW_START_EPOCH +
+            ((epoch - WINDOW_START_EPOCH) / WINDOW_SIZE) * WINDOW_SIZE))
+
+        WINDOW_FILES[$win_start]+="$file"$'\n'
+
+        WINDOW_COUNTS[$win_start]=$(( ${WINDOW_COUNTS[$win_start]:-0} + 1 ))
+
+        n_valid=$((n_valid + 1))
+
+    else
+        n_invalid=$((n_invalid + 1))
+    fi
+
+done
+
+echo "Valid files: $n_valid"
+echo "Outside range: $n_outside"
+echo "Invalid filenames: $n_invalid"
+echo ""
+
+# ============================================================
+# Run one fit
+# ============================================================
+
+run_fit() {
+
+    local win_start=$1
+    local files_text=$2
+
+    local win_end=$((win_start + WINDOW_SIZE))
+
     if (( win_end > WINDOW_END_EPOCH )); then
         win_end=$WINDOW_END_EPOCH
     fi
- 
-    win_start_str=$(date -u -d "@$win_start" "+%Y-%m-%dT%H:%M:%SZ")
-    win_end_str=$(date -u   -d "@$win_end"   "+%Y-%m-%dT%H:%M:%SZ")
-    label=$(date -u -d "@$win_start" "+%Y%m%d_%H%M")   # e.g. 20261103_2100
- 
-    echo "========================================================"
-    echo "Window: ${win_start_str}  →  ${win_end_str}"
-    echo "========================================================"
- 
-    # select files whose timestamp falls in [win_start, win_end)
-    selected_files=()
-    for file in "${ALL_FILES[@]}"; do
-        filename=$(basename "$file")
-        ts=$(echo "$filename" | grep -oE '[0-9]{4}_[0-9]{2}_[0-9]{2}_[0-9]{2}_[0-9]{2}_[0-9]{2}' || true)
-        if [[ -z "$ts" ]]; then
-            continue
-        fi
-        epoch=$(ts_to_epoch "$ts")
-        if (( epoch >= win_start && epoch < win_end )); then
-            selected_files+=("$file")
-        fi
-    done
- 
-    echo "Files in window: ${#selected_files[@]}"
- 
+
+    local start_str
+    local end_str
+    local label
+
+    start_str=$(date -u -d "@$win_start" "+%Y-%m-%dT%H:%M:%SZ")
+    end_str=$(date -u -d "@$win_end" "+%Y-%m-%dT%H:%M:%SZ")
+    label=$(date -u -d "@$win_start" "+%Y%m%d_%H%M")
+
+    local out_plot="$OUTPUT_DIR/plots/lifetime_${label}.png"
+    local out_json="$OUTPUT_DIR/jsons/lifetime_${label}.json"
+
+    local -a selected_files=()
+
+    # IMPORTANT:
+    # Read filenames and explicitly discard empty lines.
+    while IFS= read -r file; do
+        [[ -n "$file" ]] && selected_files+=("$file")
+    done <<< "$files_text"
+
     if (( ${#selected_files[@]} == 0 )); then
-        echo "  → No files in this window, skipping."
-        win_start=$(( win_start + WINDOW_SIZE ))
-        echo ""
-        continue
+        echo "[$label] No valid filenames. Skipping."
+        return 1
     fi
- 
-    out_plot="$OUTPUT_DIR/plots/lifetime_${label}.png"
-    out_json="$OUTPUT_DIR/jsons/lifetime_${label}.json"
- 
-    echo "Running lifetime fit..."
+
+    echo "[$label] Starting with ${#selected_files[@]} files"
+
     python3 "$SCRIPT" "${selected_files[@]}" \
         --output-plot "$out_plot" \
         --output-json "$out_json" \
-        --window-start "$win_start_str" \
-        --window-end   "$win_end_str" \
-        || { echo "  ERROR: fit failed for window $label"; }
- 
-    n_windows=$(( n_windows + 1 ))
-    win_start=$(( win_start + WINDOW_SIZE ))
-    echo ""
+        --window-start "$start_str" \
+        --window-end "$end_str"
+
+    local status=$?
+
+    if (( status == 0 )); then
+        echo "[$label] SUCCESS"
+        return 0
+    else
+        echo "[$label] ERROR (exit code $status)"
+        return "$status"
+    fi
+}
+
+# ============================================================
+# Parallel job management
+# ============================================================
+
+PIDS=()
+N_WINDOWS=0
+N_FAILED=0
+
+wait_oldest_job() {
+
+    local pid=${PIDS[0]}
+
+    if wait "$pid"; then
+        :
+    else
+        N_FAILED=$((N_FAILED + 1))
+    fi
+
+    PIDS=("${PIDS[@]:1}")
+}
+
+for ((win_start=WINDOW_START_EPOCH;
+      win_start<WINDOW_END_EPOCH;
+      win_start+=WINDOW_SIZE)); do
+
+    count=${WINDOW_COUNTS[$win_start]:-0}
+
+    if (( count == 0 )); then
+        continue
+    fi
+
+    # Wait if maximum number of jobs is reached
+    while (( ${#PIDS[@]} >= MAX_JOBS )); do
+        wait_oldest_job
+    done
+
+    files_text=${WINDOW_FILES[$win_start]}
+
+    run_fit "$win_start" "$files_text" &
+
+    PIDS+=("$!")
+    N_WINDOWS=$((N_WINDOWS + 1))
+
 done
- 
+
+# Wait for remaining jobs
+while (( ${#PIDS[@]} > 0 )); do
+    wait_oldest_job
+done
+
+# ============================================================
+# Summary
+# ============================================================
+
+echo ""
 echo "========================================================"
-echo "Done.  Processed $n_windows non-empty windows."
-echo "JSONs → $OUTPUT_DIR/jsons/"
-echo "Plots → $OUTPUT_DIR/plots/"
+echo "Analysis finished"
 echo "========================================================"
+
+echo "Non-empty windows: $N_WINDOWS"
+echo "Failed fits: $N_FAILED"
+
+echo "JSON: $OUTPUT_DIR/jsons/"
+echo "Plots: $OUTPUT_DIR/plots/"
+
+echo "========================================================"
+
+if (( N_FAILED > 0 )); then
+    exit 1
+fi
