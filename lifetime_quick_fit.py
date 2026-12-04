@@ -20,6 +20,8 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from scipy.optimize import curve_fit
@@ -198,7 +200,7 @@ def main():
         )
         A_c, tau_c = popt
         tau_c_err = np.sqrt(pcov[1, 1])
-    except RuntimeError:
+    except (RuntimeError, ValueError, np.linalg.LinAlgError):
         A_c, tau_c, tau_c_err = A, tau, float('nan')
     
     fit_at_bins = exp_model(t_c, A_c, tau_c)

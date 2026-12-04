@@ -85,7 +85,7 @@ def main():
     ax.errorbar(
         times, lifetimes, yerr=errors,
         fmt='o-', color='steelblue', ecolor='steelblue',
-        capsize=4, linewidth=1.5, markersize=6, label='Lifetime (1-hr window)',
+        capsize=4, linewidth=1.5, markersize=6, label='Lifetime (2-hrs window)',
     )
 
     # shade ±1σ band
